@@ -71,6 +71,7 @@ struct moe_cache_lru {
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
+    std::vector<int32_t> route_count;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
@@ -241,11 +242,19 @@ struct moe_cache_lru {
             }
         }
 
-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
-        // all misses are used at the same clock, so their CRF compare without decay
+        // Leave misses with fewer token routes on the CPU. Break ties by CRF.
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
         if (n_c > 0) {
+            if (n_tokens > 1) {
+                route_count.assign(n_expert, 0);
+                for (size_t i = 0; i < n_ids; ++i) {
+                    ++route_count[ids[i]];
+                }
+            }
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+                if (n_tokens > 1 && route_count[a] != route_count[b]) {
+                    return route_count[a] < route_count[b];
+                }
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
                 return crf_a != crf_b ? crf_a < crf_b : a < b;

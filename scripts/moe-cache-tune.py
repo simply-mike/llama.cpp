@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import Counter
 
 logger = logging.getLogger("moe-cache-tune")
 
@@ -239,11 +240,12 @@ class ClassLRU:
             else:
                 misses.append(e)
 
-        # the misses with the lowest CRF go to the CPU
+        # Leave misses with fewer token routes on the CPU. Break ties by CRF.
         n_c = min(n_cpu(len(misses)), len(misses))
         n_cpu_done = 0
         if n_c > 0:
-            misses.sort(key=lambda e: (self.crf[il * self.n_expert + e], e))
+            counts = Counter(ids) if n_tokens > 1 else {}
+            misses.sort(key=lambda e: (counts.get(e, 1), self.crf[il * self.n_expert + e], e))
             # distinct zero slots per token, a miss without one is uploaded
             token_zero = [0] * n_tokens
             n_keep = n_c

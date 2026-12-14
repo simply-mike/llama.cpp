@@ -147,14 +147,21 @@ struct cache_ref {
             }
         }
 
-        // once all the slots are in use, the share of the misses with the lowest CRF is left to the host, the rest of a miss is carried over
+        // once all the slots are in use, the host takes misses with fewer routes first
         std::vector<int32_t> zero(n_expert, -1); // the slot after the cached ones of each expert of the host
         if (share) {
             const uint64_t acc = (uint64_t) misses.size()*(*n_filled() == n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             size_t n_keep = std::min<uint64_t>(acc >> 16, misses.size());
             if (n_keep > 0) {
+                std::vector<int32_t> routes(n_expert, 0);
+                for (int32_t e : ids) {
+                    ++routes[e];
+                }
                 std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+                    if (n_tokens > 1 && routes[a] != routes[b]) {
+                        return routes[a] < routes[b];
+                    }
                     const float crf_a = crf[il*n_expert + a];
                     const float crf_b = crf[il*n_expert + b];
                     return crf_a != crf_b ? crf_a < crf_b : a < b;

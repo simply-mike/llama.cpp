@@ -311,15 +311,27 @@ static __global__ void cache_assign(
             n_keep    = (int) min(acc >> 16, (uint64_t) n);
         }
         if (n_keep > 0) {
-            // the misses with the lowest CRF, all the misses are used at the same clock
+            // Leave misses with fewer token routes on the CPU. Break ties by CRF.
+            int32_t * s_count = s_ids + n_ids;
+            if (n_tokens > 1) {
+                for (int k = 0; k < n_uniq; ++k) {
+                    s_count[k] = 0;
+                }
+                for (int i = 0; i < n_ids; ++i) {
+                    ++s_count[s_first[s_ids[i]] - 1];
+                }
+            }
             const float * crf = st.crf + (int64_t) il*st.n_expert;
             for (int i = 1; i < n; ++i) {
                 const int32_t k = s_miss[i];
                 const int32_t e = s_uniq[k];
                 int j = i;
                 for (; j > 0; --j) {
-                    const int32_t e_j = s_uniq[s_miss[j - 1]];
-                    if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
+                    const int32_t k_j = s_miss[j - 1];
+                    const int32_t e_j = s_uniq[k_j];
+                    const bool after = n_tokens > 1 && s_count[k_j] != s_count[k] ?
+                        s_count[k_j] > s_count[k] : crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e);
+                    if (!after) {
                         break;
                     }
                     s_miss[j] = s_miss[j - 1];
@@ -445,13 +457,14 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // dst:  I32 [n_used*n_tokens, 4]: the slot of each selected expert, the expert to copy to that slot (-1 if none),
 //       the slot if the expert was cached (else -1), the slot if the expert is copied (else -1)
 // a miss takes an empty slot, else the least recently used slot of each class with the max age/2^class
-// with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
+// with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the host takes misses with fewer routes first.
 // such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
 // that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
-    return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
+    const bool count_routes = op->src[7] != nullptr && ggml_nrows(op->src[0]) > 1;
+    return (2*op->src[3]->ne[0] + (count_routes ? 5 : 4)*ggml_nelements(op->src[0]))*sizeof(int32_t);
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {

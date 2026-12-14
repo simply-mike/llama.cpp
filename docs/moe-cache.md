@@ -44,6 +44,8 @@ It starts the server 6 times, at two cache sizes × shares 0, 0.5 and 0.95, and 
 
 From these runs it fits the upload and CPU speeds of the machine, then replays the routing of all the runs through a copy of the cache logic for other sizes and shares. It prints the measured speeds, the predicted t/s and the recommended arguments: the lowest share within 5% of the fastest.
 
+On CUDA with `-lm none`, `-lm mlock` or `-lm dio`, tracing during calibration disables in-graph cache lookups. Unless `LLAMA_MOE_CACHE_IN_GRAPH=0`, the tuner compares share 0 with the selected positive share without tracing at the recommended cache size. If the prediction favors share 0, it tests the fastest predicted positive share against it. It uses the same prompts and seeds for both and prefers share 0 within 5% of the fastest. These two extra runs repeat even when calibration is cached.
+
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
-- **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
+- **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so changing this limit skips recalibration.
 - **`--markdown`:** prints Markdown tables to paste in a PR.

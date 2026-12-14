@@ -517,10 +517,16 @@ def device_room(log):
     return host, m.group(1), free[m.group(1)], used
 
 
-def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
-    """two generations with the cache, reused if already in out"""
+def run_server(cmd, out, mib, share, n_predict, seed, label, warm, *, trace=True):
+    """Reuse calibration runs only. Validate without tracing, which disables in-graph lookups."""
     base = os.path.join(out, f"run-{mib}-{share:g}")
-    if os.path.isfile(base + ".json") and os.path.isfile(base + ".trace"):
+    env = os.environ.copy()
+    if trace:
+        env["LLAMA_MOE_CACHE_TRACE"] = base + ".trace"
+    else:
+        base = os.path.join(out, f"verify-{mib}-{share:g}")
+        env.pop("LLAMA_MOE_CACHE_TRACE", None)
+    if trace and os.path.isfile(base + ".json") and os.path.isfile(base + ".trace"):
         r = json.load(open(base + ".json"))
     else:
         warm()
@@ -531,7 +537,7 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
         timings: list = []
         for attempt in range(2):
             with open(base + ".log", "w") as log:
-                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace"),
+                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env,
                                         creationflags=NEW_GROUP)
             try:
                 while True:
@@ -622,7 +628,8 @@ def tune(cmd, out, max_mib):
         ms = [model_ms(m, *replay(trace, mib, share, skip), share) for share in SHARES]
         k = min(i for i in range(len(ms)) if ms[i] <= 1.05 * min(ms))  # lowest share within 5% of the fastest
         rows.append([mib] + [best(f"{1000 / x:.1f}") if i == k else f"{1000 / x:.1f}" for i, x in enumerate(ms)])
-        pick[mib] = (SHARES[k], 1000 / ms[k], 1000 / ms[0])
+        positive = k or min(range(1, len(ms)), key=ms.__getitem__)
+        pick[mib] = (SHARES[k], 1000 / ms[k], 1000 / ms[0], SHARES[positive])
 
     say(f"{code(os.path.basename(model))}: {host:.0f} MiB of experts, {dev} {free} MiB free, cache up to {cap} MiB")
     say()
@@ -639,8 +646,19 @@ def tune(cmd, out, max_mib):
     if cap >= full:
         say(f"all experts fit on {dev} ({full} MiB): drop {code('-cmoe')}, or tune a smaller cache with {code('--max-mib')}")
         return
-    share, tps, tps0 = pick[max(pick)]
-    say(f"recommended: {code(f'--moe-cache-mib {max(pick)} --moe-cache-cpu-share {share:g}')} ({tps:.1f} t/s" + (f", {tps0:.1f} with share 0)" if share > 0 else ")"))
+    mib = max(pick)
+    share, tps, tps0, positive = pick[mib]
+    if dev.startswith("CUDA") and load_mode in ("none", "mlock", "dio") and os.getenv("LLAMA_MOE_CACHE_IN_GRAPH") != "0":
+        # Compare the same two prompts and seeds on the normal execution paths.
+        speeds = {}
+        for candidate in (0.0, positive):
+            run = run_server(cmd, out, mib, candidate, N_CALIB, 1, "verify", warm, trace=False)
+            speeds[candidate] = 1000 * run["tokens"] / run["ms"]
+            say(f"without tracing: {mib} MiB, share {candidate:g}: {speeds[candidate]:.1f} t/s")
+        tps0 = speeds[0.0]
+        share = positive if speeds[positive] > 1.05 * tps0 else 0.0
+        tps = speeds[share]
+    say(f"recommended: {code(f'--moe-cache-mib {mib} --moe-cache-cpu-share {share:g}')} ({tps:.1f} t/s" + (f", {tps0:.1f} with share 0)" if share > 0 else ")"))
 
 
 def main():

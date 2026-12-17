@@ -1215,6 +1215,7 @@ struct llama_moe_cache::impl {
     const borrow_input * borrow_build = nullptr;
     bool borrow_warned = false; // the banks moved between small ubatches
 
+    bool diagnose = false;
     int32_t n_layer_main = 0; // without the nextn layers
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1546,6 +1547,12 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const char * diag = getenv("LLAMA_MOE_CACHE_DIAG");
+        diagnose = !no_alloc && diag && atoi(diag) != 0;
+        if (diagnose && !in_graph) {
+            LLAMA_LOG_INFO("moe-diag: disabled: %s\n", trace ? "trace" : !model.hdmd.rot.empty() ? "Hadamard rotation" : "LLAMA_MOE_CACHE_IN_GRAPH");
+        }
+
         // with a CPU share, the device leaves misses to the host part
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
@@ -1555,7 +1562,13 @@ struct llama_moe_cache::impl {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
             // the fill within the graph reads the data of the host experts
-            if (!in_graph || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+            if (!in_graph || g.n_slots == 0) {
+                continue;
+            }
+            if (!g.host || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                if (diagnose) {
+                    LLAMA_LOG_INFO("moe-diag: group %zu disabled: %s\n", ig, !g.host ? "non-host weights" : "per-expert scales");
+                }
                 continue;
             }
             init_dev((int32_t) ig, no_alloc);
@@ -1768,32 +1781,38 @@ struct llama_moe_cache::impl {
 
     // the host memory and the CPU backend of the host part, if the cached layers are on one device that calls serve(): one call at a time
     bool init_host_part(bool no_alloc) {
+        auto reject = [&](const char * reason) {
+            if (diagnose) {
+                LLAMA_LOG_INFO("moe-diag: CPU share disabled in graph: %s\n", reason);
+            }
+            return false;
+        };
         int32_t id = -1;
         for (const group & g : groups) {
             if (g.n_slots == 0) {
                 continue;
             }
             if (id >= 0 && g.id != id) {
-                return false;
+                return reject("multiple devices");
             }
             id = g.id;
         }
         if (id < 0) {
-            return false;
+            return reject("no cached layers");
         }
         ggml_backend_t backend = devices[id].backend;
         ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
         if (buft_host == nullptr || cpu_reg == nullptr) {
-            return false;
+            return reject("missing host buffer type or CPU registry");
         }
         hp.threadpool_new  = (decltype(ggml_threadpool_new) *)             ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new");
         hp.threadpool_free = (decltype(ggml_threadpool_free) *)            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
         hp.set_threadpool  = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_set_threadpool");
         hp.set_n_threads   = (ggml_backend_set_n_threads_t)                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_set_n_threads");
         if (hp.threadpool_new == nullptr || hp.threadpool_free == nullptr || hp.set_threadpool == nullptr || hp.set_n_threads == nullptr) {
-            return false;
+            return reject("missing CPU threadpool API");
         }
 
         int64_t n_in  = 0;
@@ -1816,7 +1835,7 @@ struct llama_moe_cache::impl {
             if (!hp.buf || !hp.backend) {
                 hp.buf.reset();
                 hp.backend.reset();
-                return false;
+                return reject("host buffer or CPU backend allocation");
             }
             hp.base = (uint8_t *) ggml_backend_buffer_get_base(hp.buf.get());
             memset(hp.base, 0, hp.size);
@@ -1834,12 +1853,13 @@ struct llama_moe_cache::impl {
         ggml_tensor * input   = ctx ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, 1, 1) : nullptr;
         ggml_tensor * experts = ctx ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_out, n_expert_used, 1) : nullptr;
         ggml_tensor * call    = ctx ? build_host_call(ctx.get(), ids, ids, input, nullptr) : nullptr;
-        if (!ctx || !ggml_backend_supports_op(backend, call) || !ggml_backend_supports_op(backend, build_host_add(ctx.get(), experts, call, ids, ids, input))) {
+        const bool can_call = ctx && ggml_backend_supports_op(backend, call);
+        if (!can_call || !ggml_backend_supports_op(backend, build_host_add(ctx.get(), experts, call, ids, ids, input))) {
             hp.buf_cpu.reset();
             hp.buf.reset();
             hp.backend.reset();
             hp.base = nullptr;
-            return false;
+            return reject(!ctx ? "context allocation" : !can_call ? "host_call" : "host_add");
         }
 
         hp.parts.resize(layers.size()*max_in_graph);
@@ -2070,7 +2090,10 @@ struct llama_moe_cache::impl {
             g.dev.carry = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_layer);
             ggml_format_name(g.dev.carry, "moe_cache.%d.carry", ig);
         }
-        if (!supports_in_graph(g)) {
+        if (const char * reason = graph_rejection(g)) {
+            if (diagnose) {
+                LLAMA_LOG_INFO("moe-diag: group %d disabled: %s\n", ig, reason);
+            }
             g.dev = {};
             return;
         }
@@ -2095,8 +2118,8 @@ struct llama_moe_cache::impl {
             g.dev.carry != nullptr ? ", the CPU computes its share of the misses while the graph runs if the threads leave 2 CPUs free" : "");
     }
 
-    // true if the device of group g computes the lookup and reads the host experts of all its layers
-    bool supports_in_graph(const group & g) const {
+    // nullptr if the device can look up and fill every layer of the group
+    const char * graph_rejection(const group & g) const {
         size_t n_tensors = 5;
         for (int32_t il : g.layers) {
             n_tensors += layers[il].experts.size();
@@ -2108,33 +2131,46 @@ struct llama_moe_cache::impl {
         };
         ggml_context_ptr ctx(ggml_init(params));
         if (!ctx) {
-            return false;
+            return "context allocation";
         }
         ggml_backend_t backend = devices[g.id].backend;
 
         // the fill op reads the host experts at their host address (none if the model has no data), so they must be in host memory of the device
         ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         if (buft_host == nullptr) {
-            return false;
+            return "no host buffer type";
         }
 
         ggml_tensor * ids    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, 1);
         ggml_tensor * assign = build_assign(ctx.get(), g, g.layers.front(), ids);
-        if (!ggml_backend_supports_op(backend, assign) || !ggml_backend_supports_op(backend, build_book(ctx.get(), g, g.layers.front(), assign))) {
-            return false;
+        if (!ggml_backend_supports_op(backend, assign)) {
+            return "assign";
+        }
+        if (!ggml_backend_supports_op(backend, build_book(ctx.get(), g, g.layers.front(), assign))) {
+            return "book";
         }
         if (g.dev.carry != nullptr && !ggml_backend_supports_op(backend, build_assign(ctx.get(), g, g.layers.front(), ids, true))) {
-            return false;
+            return "assign with CPU share";
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
-                    return false;
+                const auto actual = ggml_backend_buffer_get_type(w->buffer);
+                if (actual != buft_host) {
+                    if (diagnose) {
+                        LLAMA_LOG_INFO("moe-diag: %s buffer=%s expected=%s\n", w->name,
+                                ggml_backend_buft_name(actual), ggml_backend_buft_name(buft_host));
+                    }
+                    return "expert buffer type";
+                }
+                if (!ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
+                    if (diagnose) {
+                        LLAMA_LOG_INFO("moe-diag: fill rejected for %s on %s\n", w->name, ggml_backend_name(backend));
+                    }
+                    return "fill";
                 }
             }
         }
-        return true;
+        return nullptr;
     }
 
     // copy the state of the cache of group g from the host to the device, if the host changed it
@@ -2232,6 +2268,10 @@ struct llama_moe_cache::impl {
         size_t expert_bytes = 0;
         for (const ggml_tensor * t : g.ref) {
             expert_bytes += t->nb[2];
+        }
+        if (diagnose && (counts[0] != g.dev.counts[0] || counts[1] != g.dev.counts[1])) {
+            LLAMA_LOG_INFO("moe-diag: device lookup first_layer=%d hits=%lld copies=%lld\n", g.layers.front(),
+                    (long long) (counts[0] - g.dev.counts[0]), (long long) (counts[1] - g.dev.counts[1]));
         }
         stats_small.hits   += counts[0] - g.dev.counts[0];
         stats_small.misses += counts[1] - g.dev.counts[1];

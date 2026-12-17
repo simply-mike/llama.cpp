@@ -7,14 +7,14 @@ work="$PWD/build-moe-lab/${base:0:9}"
 action=${1:-help}
 case "$action" in
     cpu|build) ;;
-    verify|bench|bench-host|tune|sweep)
+    probe|verify|bench|bench-host|tune|sweep)
         model=${2:?Provide an absolute path to the GGUF}
         [[ "$model" == /* && -f "$model" ]] || { echo "GGUF not found: $model"; exit 1; } ;;
     pack)
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use cpu, build, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use cpu, build, probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
 out=$(mktemp -d "$work/results/$action-XXXXXX")
@@ -57,6 +57,10 @@ case "$action" in
             echo "Multi-token cache assignment with CPU share was not tested."
             exit 1
         } ;;
+    probe)
+        configure . "$work/trial" -DLLAMA_BUILD_TESTS=ON
+        cmake --build "$work/trial" --target llama-server -j 4
+        python3 "$lab/check_routes.py" "$trial" "$model" "$out/check" probe ;;
     verify) python3 "$lab/check_routes.py" "$trial" "$model" "$out/check" verify ;;
     bench|bench-host)
         if [[ "$action" == bench-host ]]; then export LLAMA_MOE_CACHE_IN_GRAPH=0; fi

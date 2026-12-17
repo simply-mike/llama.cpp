@@ -14,7 +14,7 @@ case "$action" in
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use cpu, build, control MODEL, placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use cpu, build, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
 out=$(mktemp -d "$work/results/$action-XXXXXX")
@@ -57,7 +57,7 @@ case "$action" in
             echo "Multi-token cache assignment with CPU share was not tested."
             exit 1
         } ;;
-    control) bash "$lab/tuner/control.sh" "$model" "$out" ;;
+    control) bash "$lab/tuner/control.sh" "$model" "$out" "${3:-}" ;;
     placement)
         mode=${3:-quick}
         [[ "$mode" == quick || "$mode" == full ]] || { echo "Use quick or full"; exit 1; }

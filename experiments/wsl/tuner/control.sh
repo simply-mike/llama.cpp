@@ -36,10 +36,19 @@ build_server() {
 }
 build_server
 args=("$bin" -m "$model" -ngl 99 -ncmoe 36 -lm none -nr -t 4 -tb 4 -c 4096 -np 1 -fit off)
-for variant in source patched; do
-    echo "Running $variant tuner"
-    python3 -u "$dir/$variant/scripts/moe-cache-tune.py" --out "$out/calibration" --max-mib 4096 -- "${args[@]}" | tee "$out/$variant.txt"
-done
+if [[ -n ${3:-} ]]; then
+    [[ $3 =~ ^control-[[:alnum:]]+$ ]] || { echo "Expected a control run ID"; exit 1; }
+    previous="${out%/*}/$3"
+    echo "Reusing calibration and recommendations from $3"
+    mkdir "$out/calibration"
+    cp "$previous"/{source,patched}.txt "$out/"
+    cp "$previous/calibration"/{command.txt,run-*.json,verify-*.json,verify-*.log} "$out/calibration/"
+else
+    for variant in source patched; do
+        echo "Running $variant tuner"
+        python3 -u "$dir/$variant/scripts/moe-cache-tune.py" --out "$out/calibration" --max-mib 4096 -- "${args[@]}" | tee "$out/$variant.txt"
+    done
+fi
 test_cmd=(python3 -B "$lab/control.py" "$dir/patched/scripts/moe-cache-tune.py" "$out")
 "${test_cmd[@]}" repeat "${args[@]}"
 # Only the two short probes use a server with extra device counters.

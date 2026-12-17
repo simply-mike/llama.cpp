@@ -2,6 +2,7 @@
 import json
 import re
 import runpy
+import shlex
 import sys
 from pathlib import Path
 
@@ -39,6 +40,9 @@ def main(script, directory, mode, *cmd):
         return
     root = Path(directory)
     calib = root / "calibration"
+    args = list(cmd)
+    if (calib / "command.txt").read_text() != shlex.join(args):
+        sys.exit("Calibration used a different server command. Run control without a previous ID.")
     choices = {}
     for variant in ("source", "patched"):
         text = (root / f"{variant}.txt").read_text()
@@ -64,7 +68,7 @@ def main(script, directory, mode, *cmd):
         out.mkdir()
         seed = 41 if probe else 21 + 2 * (i // 2)
         print(f"{mode} {i + 1}, share {share}, seed {seed}", flush=True)
-        run = tuner["run_server"](cmd, str(out), mib, share, 64 if probe else 512, seed, mode, lambda: None, trace=False)
+        run = tuner["run_server"](args, str(out), mib, share, 64 if probe else 512, seed, mode, lambda: None, trace=False)
         log = (out / f"verify-{mib}-{share:g}.log").read_text(errors="replace")
         check(log, share, probe)
         speeds[share].append(1000 * run["tokens"] / run["ms"])

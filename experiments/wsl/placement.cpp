@@ -1,0 +1,193 @@
+// Fixed four-sequence decode. Reload the model only when expert placement changes.
+#include "llama.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <string>
+#include <vector>
+
+constexpr int streams = 4;
+constexpr int warm = 24;
+constexpr int steps = 64;
+constexpr size_t mib = 1 << 20;
+constexpr size_t reserve = 1536;
+
+struct setting {
+    int cache;
+    int share;
+    bool graph;
+};
+
+static size_t available(ggml_backend_dev_t dev) {
+    size_t free_bytes, total;
+    ggml_backend_dev_memory(dev, &free_bytes, &total);
+    return free_bytes / mib;
+}
+
+static bool measure(llama_model * model, const llama_token tokens[][steps], setting cfg) {
+    setenv("LLAMA_MOE_CACHE_IN_GRAPH", cfg.graph ? "1" : "0", 1);
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 2048;
+    cp.n_seq_max = streams;
+    cp.n_threads = cp.n_threads_batch = 4;
+    cp.moe_cache_size = cfg.cache * mib;
+    cp.moe_cache_cpu_share = cfg.share / 100.0f;
+    auto * ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        return false;
+    }
+    auto * batch = llama_batch_ext_init(ctx);
+    bool ok = batch != nullptr;
+    std::vector<double> times;
+    uint64_t hash = 14695981039346656037ull;
+    for (llama_pos pos = 0; ok && pos < steps; ++pos) {
+        llama_batch_ext_clear(batch);
+        for (int seq = 0; seq < streams; ++seq) {
+            const int idx = llama_batch_ext_add_token(batch, seq, tokens[seq][pos]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
+                    !llama_batch_ext_set_output_logits(batch, idx, true)) {
+                ok = false;
+                break;
+            }
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (!ok || llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            ok = false;
+            break;
+        }
+        llama_synchronize(ctx);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (pos >= warm) {
+            times.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+        }
+        // Check the final logits outside the timed interval.
+        if (pos == steps - 1) {
+            const size_t bytes = sizeof(float) * llama_vocab_n_tokens(llama_model_get_vocab(model));
+            for (int seq = 0; seq < streams; ++seq) {
+                const auto * data = (const unsigned char *) llama_get_logits_ith(ctx, seq);
+                if (!data) {
+                    ok = false;
+                    break;
+                }
+                for (size_t j = 0; j < bytes; ++j) {
+                    hash = (hash ^ data[j]) * 1099511628211ull;
+                }
+            }
+        }
+    }
+    if (batch) {
+        llama_batch_ext_free(batch);
+    }
+    llama_free(ctx); // flush the cache counters before the result marker
+    if (ok) {
+        fprintf(stderr, "\nPLACEMENT_TIMES %llx", (unsigned long long) hash);
+        for (double ms : times) {
+            fprintf(stderr, " %.6f", ms);
+        }
+        fprintf(stderr, "\n");
+    }
+    return ok;
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 4) {
+        return 1;
+    }
+    const int layers = atoi(argv[2]);
+    const bool quick = std::string(argv[3]) == "quick";
+    if (layers < 1 || layers > 48) {
+        return 1;
+    }
+    unsetenv("LLAMA_MOE_CACHE_TRACE");
+    setenv("LLAMA_MOE_CACHE_DIAG", "1", 1);
+    ggml_backend_load_all();
+    auto dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (!dev) {
+        return 2;
+    }
+    fprintf(stderr, "PLACEMENT_DEVICE %s\n", ggml_backend_dev_name(dev));
+    std::vector<std::string> patterns;
+    std::vector<llama_model_tensor_buft_override> overrides;
+    for (int i = 0; i < layers; ++i) {
+        patterns.push_back("blk\\." + std::to_string(i) + R"(\.ffn_(up|down|gate|gate_up)_(ch|)exps)");
+    }
+    for (const auto & pattern : patterns) {
+        overrides.push_back({pattern.c_str(), ggml_backend_cpu_buffer_type()});
+    }
+    overrides.push_back({});
+    auto mp = llama_model_default_params();
+    mp.tensor_buft_overrides = overrides.data();
+    mp.n_gpu_layers = 99;
+    mp.use_extra_bufts = false;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    auto * model = llama_model_load_from_file(argv[1], mp);
+    if (!model || llama_model_n_layer(model) < layers) {
+        return 3;
+    }
+    const char * prompts[streams] = {
+        "The ship entered the harbor before sunrise. On the pier a sailor unfolded a map and marked the location of the lighthouse. ",
+        "def merge(a, b):\n    while a and b:\n        yield a.pop() if a[-1] > b[-1] else b.pop()\n",
+        "To make a loaf of bread, combine flour and water in a bowl. Let the dough rest before adding salt and yeast. ",
+        "A charged particle moving in a magnetic field experiences a force perpendicular to its velocity. Consider a laboratory experiment. ",
+    };
+    llama_token tokens[streams][steps];
+    for (int seq = 0; seq < streams; ++seq) {
+        std::string text;
+        for (int i = 0; i < 6; ++i) {
+            text += prompts[seq];
+        }
+        llama_token ids[1024];
+        if (llama_tokenize(llama_model_get_vocab(model), text.data(), text.size(), ids, 1024, true, false) < steps) {
+            return 4;
+        }
+        std::copy_n(ids, steps, tokens[seq]);
+    }
+    const size_t free_mib = available(dev);
+    fprintf(stderr, "PLACEMENT_FREE %zu\n", free_mib);
+    std::set<int> sizes = {512};
+    if (!quick && free_mib > reserve) {
+        const int cap = (int) std::min<size_t>(8192, (free_mib - reserve) / 512 * 512);
+        if (cap >= 512) {
+            sizes.insert(cap);
+        }
+        if (cap > 4096) {
+            sizes.insert(4096);
+        }
+    }
+    std::vector<setting> plan;
+    for (int size : sizes) {
+        for (int share : {0, 50, 90}) {
+            if (quick && share != 50) {
+                continue;
+            }
+            const bool first = (plan.size() / 2) % 2 == 0;
+            plan.push_back({size, share, first});
+            plan.push_back({size, share, !first});
+        }
+    }
+    for (int round = 0; round < 2; ++round) {
+        for (const auto & cfg : plan) {
+            const size_t room = available(dev);
+            fprintf(stderr, "\nPLACEMENT_BEGIN %d %d %d %d %zu\n", round, cfg.cache, cfg.share, cfg.graph, room);
+            if (room < cfg.cache + reserve) {
+                fprintf(stderr, "PLACEMENT_END skip\n");
+                continue;
+            }
+            const bool ok = measure(model, tokens, cfg);
+            fprintf(stderr, "\nPLACEMENT_END %s\n", ok ? "ok" : "error");
+            if (!ok) {
+                return 5;
+            }
+        }
+        std::reverse(plan.begin(), plan.end());
+    }
+    llama_model_free(model);
+    llama_backend_free();
+}

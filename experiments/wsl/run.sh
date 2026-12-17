@@ -7,14 +7,14 @@ work="$PWD/build-moe-lab/${base:0:9}"
 action=${1:-help}
 case "$action" in
     cpu|build) ;;
-    probe|verify|bench|bench-host|tune|sweep)
+    placement|probe|verify|bench|bench-host|tune|sweep)
         model=${2:?Provide an absolute path to the GGUF}
         [[ "$model" == /* && -f "$model" ]] || { echo "GGUF not found: $model"; exit 1; } ;;
     pack)
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use cpu, build, probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use cpu, build, placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
 out=$(mktemp -d "$work/results/$action-XXXXXX")
@@ -57,6 +57,16 @@ case "$action" in
             echo "Multi-token cache assignment with CPU share was not tested."
             exit 1
         } ;;
+    placement)
+        mode=${3:-quick}
+        [[ "$mode" == quick || "$mode" == full ]] || { echo "Use quick or full"; exit 1; }
+        if [[ -n "${GGML_CUDA_NO_PINNED+x}" ]]; then
+            echo "Unset GGML_CUDA_NO_PINNED before testing"
+            exit 1
+        fi
+        configure . "$work/trial" -DLLAMA_MOE_PLACEMENT=ON
+        cmake --build "$work/trial" --target moe-placement -j 4
+        python3 "$lab/placement.py" "$work/trial/bin/moe-placement" "$model" "$out" "$mode" ;;
     probe)
         configure . "$work/trial" -DLLAMA_BUILD_TESTS=ON
         cmake --build "$work/trial" --target llama-server -j 4

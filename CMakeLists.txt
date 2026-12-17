@@ -320,3 +320,9 @@ configure_file(cmake/llama.pc.in
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/llama.pc"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+
+if (LLAMA_MOE_PLACEMENT)
+    add_executable(moe-placement EXCLUDE_FROM_ALL experiments/wsl/placement.cpp)
+    target_compile_features(moe-placement PRIVATE cxx_std_17)
+    target_link_libraries(moe-placement PRIVATE llama ggml-cpu)
+endif()

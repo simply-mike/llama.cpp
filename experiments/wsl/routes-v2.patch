@@ -1,0 +1,172 @@
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 62ac0ce14..97d7217c8 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -184,14 +184,14 @@ static __device__ int cache_class_of(const cache_state & st, const int32_t key)
+
+ // an empty slot, else the least recently used slot of each list not selected by this layer with the max age/2^class
+ // called by a warp, lane c searches list c
+-static __device__ int32_t cache_victim(const cache_state & st, const int il, const int32_t * s_slot, const int lane) {
++static __device__ int32_t cache_victim(const cache_state & st, const int il, const int32_t * s_first, const int lane) {
+     int32_t s     = -1;
+     int64_t score = -1; // no candidate
+     bool    empty = false;
+     if (lane < st.n_class) {
+         for (s = st.head[lane]; s >= 0; s = st.next[s]) {
+             const int32_t key = st.key_of[s];
+-            if (key < 0 || key / st.n_expert != il || s_slot[key % st.n_expert] == -2) {
++            if (key < 0 || key / st.n_expert != il || s_first[key % st.n_expert] == 0) {
+                 break;
+             }
+         }
+@@ -233,7 +233,7 @@ static __global__ void cache_assign(
+     ggml_cuda_pdl_lc();
+
+     extern __shared__ int32_t smem[];
+-    int32_t * s_slot  = smem;                  // [n_expert] slot of each expert, -2 if not selected, -1 if a miss without a slot yet
++    int32_t * s_slot  = smem;                  // [n_expert] slot of a selected expert, negative route count for a ranked miss
+     int32_t * s_first = s_slot  + st.n_expert; // [n_expert] 1 + index of the expert in s_uniq, 0 if not selected
+     int32_t * s_uniq  = s_first + st.n_expert; // [n_ids] selected experts in the order of their first use
+     int32_t * s_pos   = s_uniq  + n_ids;       // [n_ids] index in ids of the first use
+@@ -251,7 +251,6 @@ static __global__ void cache_assign(
+     }
+
+     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
+-        s_slot[e]  = -2;
+         s_first[e] = 0;
+     }
+     __syncthreads();
+@@ -267,6 +266,7 @@ static __global__ void cache_assign(
+     }
+     __syncthreads();
+
++    const bool rank_routes = carry != nullptr && n_tokens >= 8 && share_q > 0 && share_q < 65536;
+     if (threadIdx.x == 0) {
+         int n = 0;
+         for (int i = 0; i < n_ids; ++i) {
+@@ -275,6 +275,9 @@ static __global__ void cache_assign(
+                 s_uniq[n] = e;
+                 s_pos[n]  = i;
+                 s_first[e] = ++n;
++            } else if (rank_routes && s_slot[e] < 0) {
++                // A miss starts at -1. Only the first thread updates it before slot assignment.
++                --s_slot[e];
+             }
+         }
+         n_uniq = n;
+@@ -311,15 +314,19 @@ static __global__ void cache_assign(
+             n_keep    = (int) min(acc >> 16, (uint64_t) n);
+         }
+         if (n_keep > 0) {
+-            // the misses with the lowest CRF, all the misses are used at the same clock
++            // Keep the CRF order if all misses go to the host. Order affects zero-slot conflicts.
++            const bool by_routes = rank_routes && n_keep < n;
+             const float * crf = st.crf + (int64_t) il*st.n_expert;
+             for (int i = 1; i < n; ++i) {
+                 const int32_t k = s_miss[i];
+                 const int32_t e = s_uniq[k];
+                 int j = i;
+                 for (; j > 0; --j) {
+-                    const int32_t e_j = s_uniq[s_miss[j - 1]];
+-                    if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
++                    const int32_t k_j = s_miss[j - 1];
++                    const int32_t e_j = s_uniq[k_j];
++                    const bool after = by_routes && s_slot[e_j] != s_slot[e] ?
++                        s_slot[e_j] < s_slot[e] : crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e);
++                    if (!after) {
+                         break;
+                     }
+                     s_miss[j] = s_miss[j - 1];
+@@ -374,7 +381,7 @@ static __global__ void cache_assign(
+         for (int i = n_host; i < n_miss; ++i) {
+             const int32_t k = s_miss[i];
+             const int32_t e = s_uniq[k];
+-            const int32_t v = cache_victim(st, il, s_slot, lane);
++            const int32_t v = cache_victim(st, il, s_first, lane);
+             if (lane == 0 && v >= 0) {
+                 if (st.key_of[v] >= 0) {
+                     st.map[st.key_of[v]] = -1;
+@@ -445,7 +452,7 @@ static __global__ void cache_book(const cache_state st, const int il) {
+ // dst:  I32 [n_used*n_tokens, 4]: the slot of each selected expert, the expert to copy to that slot (-1 if none),
+ //       the slot if the expert was cached (else -1), the slot if the expert is copied (else -1)
+ // a miss takes an empty slot, else the least recently used slot of each class with the max age/2^class
+-// with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
++// with a share, dst is [n_used*n_tokens, 5]: once full, rank split misses by route count for 8 tokens, then by CRF.
+ // such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
+ // that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
+ // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index dfa050493..f5408ea78 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -80,6 +80,7 @@ struct moe_cache_lru {
+     uint32_t seen_gen = 0;
+     std::vector<int32_t> uniq;  // the distinct selected experts
+     std::vector<int32_t> misses;
++    std::vector<int32_t> route_count;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+@@ -285,11 +286,23 @@ struct moe_cache_lru {
+             }
+         }
+
+-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
+-        // all misses are used at the same clock, so their CRF compare without decay
++        // Rank split misses by route count on large batches. Keep CRF order for all-host zero-slot assignment.
+         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
+         if (n_c > 0) {
++            const bool by_routes = n_tokens >= 8 && n_c < misses.size() && uniq.size() < n_ids;
++            if (by_routes) {
++                route_count.resize(n_expert);
++                for (int32_t e : uniq) {
++                    route_count[e] = 0;
++                }
++                for (size_t i = 0; i < n_ids; ++i) {
++                    ++route_count[ids[i]];
++                }
++            }
+             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
++                if (by_routes && route_count[a] != route_count[b]) {
++                    return route_count[a] < route_count[b];
++                }
+                 const float crf_a = crf[make_key(il, a)];
+                 const float crf_b = crf[make_key(il, b)];
+                 return crf_a != crf_b ? crf_a < crf_b : a < b;
+diff --git a/tests/test-moe-cache-ops.cpp b/tests/test-moe-cache-ops.cpp
+index 05ace5c3b..52f1a0e5f 100644
+--- a/tests/test-moe-cache-ops.cpp
++++ b/tests/test-moe-cache-ops.cpp
+@@ -147,14 +147,21 @@ struct cache_ref {
+             }
+         }
+
+-        // once all the slots are in use, the share of the misses with the lowest CRF is left to the host, the rest of a miss is carried over
++        // prefer fewer routes only when the misses are split on large batches
+         std::vector<int32_t> zero(n_expert, -1); // the slot after the cached ones of each expert of the host
+         if (share) {
+             const uint64_t acc = (uint64_t) misses.size()*(*n_filled() == n_slots ? share_q : 0) + (uint32_t) carry[il];
+             carry[il] = (int32_t) (acc & 0xffff);
+             size_t n_keep = std::min<uint64_t>(acc >> 16, misses.size());
+             if (n_keep > 0) {
++                std::vector<int32_t> routes(n_expert, 0);
++                for (int32_t e : ids) {
++                    ++routes[e];
++                }
+                 std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
++                    if (n_tokens >= 8 && n_keep < misses.size() && routes[a] != routes[b]) {
++                        return routes[a] < routes[b];
++                    }
+                     const float crf_a = crf[il*n_expert + a];
+                     const float crf_b = crf[il*n_expert + b];
+                     return crf_a != crf_b ? crf_a < crf_b : a < b;
+@@ -1132,6 +1139,9 @@ int main(void) {
+         cache_case(64,  1, 40, 8, 4, 2, 1, 0.5f,  8),
+         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
+         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
++        cache_case(128, 2, 72, 8, 8, 2, 1, 0.5f,  8),
++        cache_case(128, 2, 72, 8, 8, 2, 1, 0.9f,  8),
++        cache_case(128, 2, 72, 8, 7, 2, 1, 0.9f,  8),
+         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+
+         host_case(64,   8,  true),

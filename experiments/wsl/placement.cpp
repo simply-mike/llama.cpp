@@ -6,13 +6,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <set>
 #include <string>
 #include <vector>
 
-constexpr int streams = 4;
-constexpr int warm = 24;
-constexpr int steps = 64;
+constexpr int max_streams = 8;
+constexpr int max_steps = 128;
 constexpr size_t mib = 1 << 20;
 constexpr size_t reserve = 1536;
 
@@ -20,6 +20,7 @@ struct setting {
     int cache;
     int share;
     bool graph;
+    int streams = 4;
 };
 
 static size_t available(ggml_backend_dev_t dev) {
@@ -28,7 +29,10 @@ static size_t available(ggml_backend_dev_t dev) {
     return free_bytes / mib;
 }
 
-static bool measure(llama_model * model, const llama_token tokens[][steps], setting cfg) {
+static bool measure(llama_model * model, const llama_token tokens[][max_steps], setting cfg, bool matrix) {
+    const int streams = cfg.streams;
+    const int steps = matrix ? max_steps : 64;
+    const int warm = matrix ? 64 : 24;
     setenv("LLAMA_MOE_CACHE_IN_GRAPH", cfg.graph ? "1" : "0", 1);
     auto cp = llama_context_default_params();
     cp.n_ctx = 2048;
@@ -99,6 +103,7 @@ int main(int argc, char ** argv) {
     }
     const int layers = atoi(argv[2]);
     const bool quick = std::string(argv[3]) == "quick";
+    const bool matrix = std::string(argv[3]) == "matrix";
     if (layers < 1 || layers > 48) {
         return 1;
     }
@@ -131,16 +136,22 @@ int main(int argc, char ** argv) {
     if (!model || llama_model_n_layer(model) < layers) {
         return 3;
     }
-    const char * prompts[streams] = {
+    const int streams = matrix ? max_streams : 4;
+    const int steps = matrix ? max_steps : 64;
+    const char * prompts[max_streams] = {
         "The ship entered the harbor before sunrise. On the pier a sailor unfolded a map and marked the location of the lighthouse. ",
         "def merge(a, b):\n    while a and b:\n        yield a.pop() if a[-1] > b[-1] else b.pop()\n",
         "To make a loaf of bread, combine flour and water in a bowl. Let the dough rest before adding salt and yeast. ",
         "A charged particle moving in a magnetic field experiences a force perpendicular to its velocity. Consider a laboratory experiment. ",
+        "A network packet arrives at the edge router. The router checks its destination address and chooses the longest matching prefix. ",
+        "In the early spring the valley is covered in wild flowers. Snow is still visible on the northern slopes of the mountains. ",
+        "SELECT customer_id, COUNT(*) AS orders FROM sales WHERE price > 0 GROUP BY customer_id ORDER BY orders DESC; ",
+        "The first movement opens with a quiet theme for the strings. Two measures later the woodwinds repeat the melody in a different key. ",
     };
-    llama_token tokens[streams][steps];
+    llama_token tokens[max_streams][max_steps];
     for (int seq = 0; seq < streams; ++seq) {
         std::string text;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < (matrix ? 12 : 6); ++i) {
             text += prompts[seq];
         }
         llama_token ids[1024];
@@ -152,7 +163,7 @@ int main(int argc, char ** argv) {
     const size_t free_mib = available(dev);
     fprintf(stderr, "PLACEMENT_FREE %zu\n", free_mib);
     std::set<int> sizes = {512};
-    if (!quick && free_mib > reserve) {
+    if (!matrix && !quick && free_mib > reserve) {
         const int cap = (int) std::min<size_t>(8192, (free_mib - reserve) / 512 * 512);
         if (cap >= 512) {
             sizes.insert(cap);
@@ -162,6 +173,16 @@ int main(int argc, char ** argv) {
         }
     }
     std::vector<setting> plan;
+    if (matrix) {
+        int batch, share;
+        while (std::cin >> batch >> share) {
+            if (batch < 1 || batch > max_streams || share < 0 || share > 100) {
+                return 1;
+            }
+            plan.push_back({4096, share, true, batch});
+        }
+        sizes.clear();
+    }
     for (int size : sizes) {
         for (int share : {0, 50, 90}) {
             if (quick && share != 50) {
@@ -172,15 +193,18 @@ int main(int argc, char ** argv) {
             plan.push_back({size, share, !first});
         }
     }
-    for (int round = 0; round < 2; ++round) {
+    for (int round = 0; round < (matrix ? 1 : 2); ++round) {
         for (const auto & cfg : plan) {
             const size_t room = available(dev);
             fprintf(stderr, "\nPLACEMENT_BEGIN %d %d %d %d %zu\n", round, cfg.cache, cfg.share, cfg.graph, room);
+            if (matrix) {
+                fprintf(stderr, "MATRIX_BATCH %d\n", cfg.streams);
+            }
             if (room < cfg.cache + reserve) {
                 fprintf(stderr, "PLACEMENT_END skip\n");
                 continue;
             }
-            const bool ok = measure(model, tokens, cfg);
+            const bool ok = measure(model, tokens, cfg, matrix);
             fprintf(stderr, "\nPLACEMENT_END %s\n", ok ? "ok" : "error");
             if (!ok) {
                 return 5;

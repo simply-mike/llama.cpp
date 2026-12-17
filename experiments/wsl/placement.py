@@ -30,11 +30,17 @@ def parse(log, layers):
             row["status"] = "missing_metrics"
             continue
         ms = list(map(float, times[2].split()))
-        if len(ms) != 40 or not all(math.isfinite(x) and x > 0 for x in ms):
+        matrix = re.search(r"MATRIX_BATCH (\d+)", block)
+        batch = int(matrix[1]) if matrix else 4
+        if matrix:
+            row["batch"] = batch
+        if len(ms) != (64 if matrix else 40) or not all(math.isfinite(x) and x > 0 for x in ms):
             row["status"] = "invalid_times"
             continue
         hits, misses, cpu = map(int, stats.groups()[:3])
         counts = re.findall(r"moe-diag: device lookup first_layer=\d+ hits=(\d+) copies=(\d+)", block)
+        if matrix:
+            counts = re.findall(r"control device hits=(\d+) copies=(\d+)", block)
         dh = sum(int(h) for h, _ in counts)
         dc = sum(int(c) for _, c in counts)
         if dh + dc:
@@ -45,8 +51,8 @@ def parse(log, layers):
             observed = "host"
         else:
             observed = "unknown"
-        row.update(observed=observed, tps=4000/st.mean(ms),
-                   p95_ms=sorted(ms)[37], final_hash=times[1], hits=hits, misses=misses,
+        row.update(observed=observed, tps=1000*batch/st.mean(ms),
+                   p95_ms=sorted(ms)[math.ceil(len(ms)*0.95)-1], final_hash=times[1], hits=hits, misses=misses,
                    cpu=cpu, uploaded_mib=stats[4], device_hits=dh, device_copies=dc)
     return records
 

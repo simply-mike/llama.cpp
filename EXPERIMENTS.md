@@ -1,5 +1,9 @@
 # Общий прогон MoE под WSL2
 
+[Результаты Qwen3 на RTX 4070 SUPER и Ryzen 7 7800X3D, 17 декабря 2026](experiments/results/2026-12-17-qwen3-wsl.md)
+
+[Результаты OLMoE на RTX 4070 SUPER и Ryzen 7 7800X3D, 17 декабря 2026](experiments/results/2026-12-17-olmoe-wsl.md)
+
 [Подготовка, требования и поэтапный запуск](RTX-WSL.md). Для переноса достаточно клона одной ветки.
 
 - [CPU и MUL_MAT_ID](https://github.com/simply-mike/llama.cpp/blob/cpu-mmid-skip-inactive/EXPERIMENTS.md) — микробенчмарк ARM64/AVX2 и отдельное сравнение серверов с CPU-патчем.

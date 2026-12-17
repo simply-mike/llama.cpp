@@ -1,4 +1,4 @@
-// Fixed four-sequence decode. Reload the model only when expert placement changes.
+// Fixed-input decode. Reload the model only when expert placement changes.
 #include "llama.h"
 #include "ggml-cpu.h"
 
@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <string>
@@ -29,7 +30,7 @@ static size_t available(ggml_backend_dev_t dev) {
     return free_bytes / mib;
 }
 
-static bool measure(llama_model * model, const llama_token tokens[][max_steps], setting cfg, bool matrix) {
+static bool measure(llama_model * model, const llama_token tokens[][max_steps], setting cfg, bool matrix, const char * dump) {
     const int streams = cfg.streams;
     const int steps = matrix ? max_steps : 64;
     const int warm = matrix ? 64 : 24;
@@ -43,6 +44,12 @@ static bool measure(llama_model * model, const llama_token tokens[][max_steps], 
     auto * ctx = llama_init_from_model(model, cp);
     if (!ctx) {
         return false;
+    }
+    std::ofstream logits;
+    if (dump) {
+        logits.open(std::string(dump) + "/" + std::to_string(streams) + "-" + std::to_string(cfg.share), std::ios::binary);
+        const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        logits.write((const char *) &vocab, sizeof(vocab));
     }
     auto * batch = llama_batch_ext_init(ctx);
     bool ok = batch != nullptr;
@@ -68,8 +75,7 @@ static bool measure(llama_model * model, const llama_token tokens[][max_steps], 
         if (pos >= warm) {
             times.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
         }
-        // Check the final logits outside the timed interval.
-        if (pos == steps - 1) {
+        if (dump || pos == steps - 1) {
             const size_t bytes = sizeof(float) * llama_vocab_n_tokens(llama_model_get_vocab(model));
             for (int seq = 0; seq < streams; ++seq) {
                 const auto * data = (const unsigned char *) llama_get_logits_ith(ctx, seq);
@@ -77,11 +83,24 @@ static bool measure(llama_model * model, const llama_token tokens[][max_steps], 
                     ok = false;
                     break;
                 }
+                if (dump) {
+                    const int32_t target = pos + 1 < steps ? tokens[seq][pos + 1] : -1;
+                    logits.write((const char *) &tokens[seq][pos], sizeof(int32_t));
+                    logits.write((const char *) &target, sizeof(target));
+                    logits.write((const char *) data, bytes);
+                    if (pos != steps - 1) {
+                        continue;
+                    }
+                }
                 for (size_t j = 0; j < bytes; ++j) {
                     hash = (hash ^ data[j]) * 1099511628211ull;
                 }
             }
         }
+    }
+    if (dump) {
+        logits.close();
+        ok = ok && logits.good();
     }
     if (batch) {
         llama_batch_ext_free(batch);
@@ -98,12 +117,14 @@ static bool measure(llama_model * model, const llama_token tokens[][max_steps], 
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 4) {
+    if (argc < 4 || argc > 6) {
         return 1;
     }
     const int layers = atoi(argv[2]);
     const bool quick = std::string(argv[3]) == "quick";
     const bool matrix = std::string(argv[3]) == "matrix";
+    const char * dump = argc == 6 ? argv[5] : nullptr;
+    const bool alternate = argc >= 5 && std::string(argv[4]) == "alternate";
     if (layers < 1 || layers > 48) {
         return 1;
     }
@@ -148,11 +169,21 @@ int main(int argc, char ** argv) {
         "SELECT customer_id, COUNT(*) AS orders FROM sales WHERE price > 0 GROUP BY customer_id ORDER BY orders DESC; ",
         "The first movement opens with a quiet theme for the strings. Two measures later the woodwinds repeat the melody in a different key. ",
     };
+    const char * extra[max_streams] = {
+        "The archive contains travel notes from expeditions to distant islands. Each envelope bears the date of arrival and the name of its author. ",
+        "A balanced tree keeps the longest path from the root to a leaf close to the shortest path, so lookup remains efficient. ",
+        "When measuring the distance to a nearby star, astronomers compare its apparent position six months apart against the background sky. ",
+        "Before the concert the pianist asked the technician to check the pedal and tune the upper register of the instrument. ",
+        "The first prototype used a small motor to lift the arm, while a second motor adjusted the position of the sensor. ",
+        "Water moves from the roots into the leaves through a system of vessels. Evaporation at the leaf surface helps sustain this flow. ",
+        "A compiler can eliminate a redundant load when it proves that no intervening instruction modifies the same memory location. ",
+        "At the end of the market day the merchant counted the coins and recorded each sale in a small leather notebook. ",
+    };
     llama_token tokens[max_streams][max_steps];
     for (int seq = 0; seq < streams; ++seq) {
         std::string text;
         for (int i = 0; i < (matrix ? 12 : 6); ++i) {
-            text += prompts[seq];
+            text += alternate ? extra[(seq + i) % max_streams] : prompts[seq];
         }
         llama_token ids[1024];
         if (llama_tokenize(llama_model_get_vocab(model), text.data(), text.size(), ids, 1024, true, false) < steps) {
@@ -174,12 +205,12 @@ int main(int argc, char ** argv) {
     }
     std::vector<setting> plan;
     if (matrix) {
-        int batch, share;
-        while (std::cin >> batch >> share) {
-            if (batch < 1 || batch > max_streams || share < 0 || share > 100) {
+        int batch, share, cache;
+        while (std::cin >> batch >> share >> cache) {
+            if (batch < 1 || batch > max_streams || share < 0 || share > 100 || cache < 64 || cache > 8192) {
                 return 1;
             }
-            plan.push_back({4096, share, true, batch});
+            plan.push_back({cache, share, true, batch});
         }
         sizes.clear();
     }
@@ -204,7 +235,7 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "PLACEMENT_END skip\n");
                 continue;
             }
-            const bool ok = measure(model, tokens, cfg, matrix);
+            const bool ok = measure(model, tokens, cfg, matrix, dump);
             fprintf(stderr, "\nPLACEMENT_END %s\n", ok ? "ok" : "error");
             if (!ok) {
                 return 5;

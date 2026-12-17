@@ -7,14 +7,14 @@ work="$PWD/build-moe-lab/${base:0:9}"
 action=${1:-help}
 case "$action" in
     cpu|build) ;;
-    matrix|control|placement|probe|verify|bench|bench-host|tune|sweep)
+    quality|matrix|control|placement|probe|verify|bench|bench-host|tune|sweep)
         model=${2:?Provide an absolute path to the GGUF}
         [[ "$model" == /* && -f "$model" ]] || { echo "GGUF not found: $model"; exit 1; } ;;
     pack)
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use cpu, build, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use cpu, build, quality MODEL, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
 out=$(mktemp -d "$work/results/$action-XXXXXX")
@@ -57,7 +57,7 @@ case "$action" in
             echo "Multi-token cache assignment with CPU share was not tested."
             exit 1
         } ;;
-    matrix) bash "$lab/matrix.sh" "$model" "$out" ;;
+    quality|matrix) bash "$lab/matrix.sh" "$model" "$out" "$action" ;;
     control) bash "$lab/tuner/control.sh" "$model" "$out" "${3:-}" ;;
     placement)
         mode=${3:-quick}

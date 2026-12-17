@@ -45,4 +45,9 @@ for variant in base routes; do
         exit 1
     }
 done
-python3 -B "$lab/matrix.py" "$PWD/$dir" "$1" "$out"
+if [[ ${3:-matrix} == quality ]]; then
+    c++ -std=c++17 -O3 "$lab/compare-logits.cpp" -o "$dir/compare"
+    python3 -B "$lab/quality.py" "$PWD/$dir" "$1" "$out"
+else
+    python3 -B "$lab/matrix.py" "$PWD/$dir" "$1" "$out"
+fi

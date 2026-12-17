@@ -48,7 +48,7 @@ def main(directory, model, out):
             print(f"Round {i+1}/3, {variant}, 24 settings: {path}", flush=True)
             with path.open("w") as log:
                 proc = subprocess.run([str(directory / variant), model, "36", "matrix"],
-                                      input="".join(f"{n} {s}\n" for n, s in plan), text=True,
+                                      input="".join(f"{n} {s} 4096\n" for n, s in plan), text=True,
                                       stdout=log, stderr=subprocess.STDOUT)
             runs = parse(path.read_text(errors="replace"), 36)
             for r in runs:

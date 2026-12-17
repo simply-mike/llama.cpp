@@ -53,9 +53,12 @@ if mode not in ("verify", "bench"):
     raise ValueError("use verify or bench")
 os.environ.pop("LLAMA_MOE_CACHE_TRACE", None)
 if mode == "bench":
-    print(run("bench","server",4))
+    metrics = run("bench", "server", 4)
+    print(metrics)
     log = (root / "bench-server-4.log").read_text()
-    print("In-graph CPU share available:", "the CPU computes its share of the misses while the graph runs" in log)
+    metrics["graph_available"] = "the CPU computes its share of the misses while the graph runs" in log
+    print("In-graph CPU share available:", metrics["graph_available"])
+    (root / "metrics.json").write_text(json.dumps(metrics) + "\n")
     sys.exit(0)
 trace=root/'verify.mct'
 os.environ['LLAMA_MOE_CACHE_TRACE']=str(trace)

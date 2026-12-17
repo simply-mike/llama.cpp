@@ -26,7 +26,7 @@ lscpu
 free -h
 cmake --version
 python3 --version
-unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_IN_GRAPH
+unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_IN_GRAPH PYTHONOPTIMIZE
 if [[ "$action" == cpu ]]; then
     cp "$lab/cpu/fixed.txt" "$out/"
     python3 "$lab/cpu/pc.py" "$out"
@@ -65,7 +65,8 @@ case "$action" in
             i=$((i+1))
             echo "$i $variant"
             python3 "$lab/check_routes.py" "$work/$variant/bin/llama-server" "$model" "$out/$i-$variant" bench
-        done ;;
+        done
+        python3 "$lab/summary.py" "$out" ;;
     tune)
         python3 scripts/moe-cache-tune.py --out "$out/tune" --max-mib "${3:-4096}" -- "$trial" -m "$model" -ngl 99 -cmoe -lm none -nr -t 4 -tb 4 -c 4096 -np 1 ;;
     sweep)

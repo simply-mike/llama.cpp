@@ -26,7 +26,7 @@ add_executable(bench bench.cpp)
 target_compile_features(bench PRIVATE cxx_std_17)
 target_link_libraries(bench PRIVATE ggml-cpu ggml-base)
 """)
-    (p/'bench.cpp').write_bytes(Path('bench.cpp').read_bytes())
+    (p/'bench.cpp').write_bytes((root/'bench.cpp').read_bytes())
     build=p/'build'
     run('cmake','-S',p,'-B',build,'-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=OFF','-DGGML_NATIVE=OFF','-DGGML_AVX2=ON','-DGGML_OPENMP=OFF','-DGGML_BLAS=OFF','-DGGML_CUDA=OFF')
     file=source/'ggml/src/ggml-cpu/ggml-cpu.c'

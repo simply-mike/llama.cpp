@@ -1,6 +1,6 @@
 # llama.cpp на RTX 12 ГБ под WSL2
 
-Руководство для Windows, 32 ГБ RAM, одной NVIDIA RTX и Ubuntu 24.04 x86-64. Исходная версия llama.cpp — [0c4e8c850](https://github.com/ggml-org/llama.cpp/commit/0c4e8c850d34eaa7e6db4760ed764a3ade667f28). Скрипты лежат в ветке [moe-tests-wsl](https://github.com/simply-mike/llama.cpp/tree/moe-tests-wsl). Для первой проверки хватит этой ветки и OLMoE.
+Руководство для Windows, 32 ГБ RAM, одной NVIDIA RTX и Fedora 44 WSL x86-64. Есть также команды для Ubuntu 24.04. Исходная версия llama.cpp — [0c4e8c850](https://github.com/ggml-org/llama.cpp/commit/0c4e8c850d34eaa7e6db4760ed764a3ade667f28). Скрипты лежат в ветке [moe-tests-wsl](https://github.com/simply-mike/llama.cpp/tree/moe-tests-wsl). Для первой проверки хватит этой ветки и OLMoE.
 
 **Порядок работы.** Сначала проверить CPU и сборку CUDA, затем получить ответ сервера на OLMoE и сверить replay. Основные замеры провести на Qwen3. Qwen4 оставить для отдельной проверки памяти и PLE. Переходить к следующему этапу после успешного завершения предыдущего. При повторном запуске начать с раздела 3 и пропустить уже выполненную установку.
 
@@ -14,7 +14,7 @@ wsl --status
 wsl --list --verbose
 ```
 
-Если Ubuntu уже использует WSL 2, оставить её. Для новой установки в PowerShell администратора выполнить `wsl --install -d Ubuntu-24.04`, при необходимости перезагрузить ПК и создать пользователя Ubuntu. Для обновления WSL служит `wsl --update`. [Инструкция Microsoft](https://learn.microsoft.com/windows/wsl/install).
+Если Fedora или Ubuntu уже использует WSL 2 и nvidia-smi видит RTX, пропустить установку дистрибутива и драйвера. Для новой установки в PowerShell администратора выполнить `wsl --install -d Ubuntu-24.04`, при необходимости перезагрузить ПК и создать пользователя Ubuntu. Для обновления WSL служит `wsl --update`. [Инструкция Microsoft](https://learn.microsoft.com/windows/wsl/install).
 
 По умолчанию лимит WSL2 составляет половину RAM. Для Qwen3 и Qwen4 предлагаю начать с 24 ГБ и оставить Windows около 8 ГБ. Это лимит виртуальной машины, включая все дистрибутивы. Открыть `notepad "$env:USERPROFILE\.wslconfig"` в PowerShell. В существующей секции обновить нужные ключи, остальные настройки сохранить. Если файла нет, создать его без расширения .txt.
 
@@ -24,11 +24,11 @@ memory=24GB
 swap=4GB
 ```
 
-Сохранить работу во всех дистрибутивах, включая Docker Desktop. Команда `wsl --shutdown` в PowerShell останавливает их все. После неё открыть Ubuntu заново. [Параметры .wslconfig](https://learn.microsoft.com/windows/wsl/wsl-config).
+Сохранить работу во всех дистрибутивах, включая Docker Desktop. Команда `wsl --shutdown` в PowerShell останавливает их все. После неё снова открыть свой дистрибутив и проверить `free -h`. При текущем лимите около 15 ГиБ можно начинать с CPU и OLMoE. Перед Qwen3 и Qwen4 проверить, что WSL видит примерно 23–24 ГиБ. [Параметры .wslconfig](https://learn.microsoft.com/windows/wsl/wsl-config).
 
-## 2. Ubuntu и CUDA
+## 2. Зависимости и CUDA в WSL2
 
-Дальше все команды выполняются в Bash внутри WSL. Держать исходники, модели и сборки на Linux-разделе WSL, например в домашнем каталоге на SSD. Для трёх моделей понадобится 53,65 ГБ только под GGUF. Для них, Toolkit и сборок желательно иметь 90–100 ГБ свободного места и на диске Windows, где хранится WSL.
+Команды установки для Fedora можно вводить в zsh. Скрипты запускать через bash. Для оставшихся разделов можно перейти в Bash командой `bash` после настройки PATH. Держать исходники, модели и сборки на Linux-разделе WSL, например в домашнем каталоге на SSD. Для трёх моделей понадобится 53,65 ГБ только под GGUF. Для них, Toolkit и сборок желательно иметь 90–100 ГБ свободного места и на диске Windows, где хранится WSL.
 
 ```bash
 cat /etc/os-release
@@ -38,16 +38,60 @@ df -h "$HOME"
 nproc
 lscpu | grep -E 'Model name|avx2'
 nvidia-smi
-sudo apt update
-sudo apt install -y build-essential cmake git curl ca-certificates python3 libssl-dev procps
 cmake --version
 python3 --version
-nvcc --version
+command -v nvcc || find /usr/local /opt -name nvcc -type f 2>/dev/null
 ```
 
 Нужны CMake 3.20+, Python 3.10+ и AVX2 для CPU-теста. Для четырёх потоков и графового CPU-share оставить минимум два дополнительных логических CPU свободными. Если `nvidia-smi` не видит GPU, сначала проверить драйвер Windows и версию WSL. Поле CUDA Version в nvidia-smi показывает возможности драйвера. Компилятор проверяется командой `nvcc --version`.
 
-Если совместимый Toolkit уже работает, пропустить установку. Для свежей Ubuntu 24.04 x86-64 ниже приведён вариант с CUDA 12.8. Для другой версии Ubuntu или более новой архитектуры GPU выбрать подходящий Toolkit по [руководству NVIDIA для WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html). Linux-драйвер NVIDIA внутри WSL устанавливать нельзя. Использовать пакет toolkit без cuda-drivers.
+Если nvcc уже есть на диске, добавить каталог с ним в PATH и проверить `nvcc --version`. Если совместимый Toolkit работает, пропустить его установку. Для WSL используется драйвер Windows. Не устанавливать Linux-драйвер, cuda-drivers или nvidia-open. [Правила NVIDIA для WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html).
+
+### Fedora 44 x86-64, DNF5 и zsh
+
+Выполнить этот подраздел и перейти к разделу 3. На Ryzen 7 7800X3D из тестовой конфигурации видны AVX2, AVX-512 и 16 логических CPU. Микробенчмарк проверяет AVX2. Для него достаточно первого блока, CUDA пока не нужна.
+
+```bash
+sudo dnf install -y bash git gcc gcc-c++ make cmake python3 openssl-devel procps-ng util-linux tar gzip ca-certificates dnf5-plugins
+command -v curl || sudo dnf install -y curl
+g++ --version
+```
+
+При CUDA UMD 13.4 на RTX 4070 начать с Toolkit 13.4. Проверить, есть ли он в PATH или в /usr/local/cuda-13.4/bin. Если отсутствует, подключить [репозиторий NVIDIA для Fedora 44](https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/) и установить только Toolkit. Если репозиторий уже подключён, пропустить addrepo. При установке проверить список пакетов до подтверждения. [Инструкция NVIDIA для Fedora](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#fedora).
+
+```bash
+if ! grep -qs '^\[cuda-fedora44-x86_64\]' /etc/yum.repos.d/*.repo; then
+    sudo dnf config-manager addrepo --from-repofile=https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/cuda-fedora44.repo
+fi
+sudo dnf install cuda-toolkit-13-4
+```
+
+Проверить инструменты и сделать путь доступным в новых сеансах zsh. При другой установленной версии заменить каталог в обеих командах.
+
+```bash
+export PATH="/usr/local/cuda-13.4/bin:$PATH"
+nvcc --version
+nvidia-smi
+```
+
+Если nvcc найден, сохранить путь для zsh один раз.
+
+```bash
+grep -Fqx 'export PATH="/usr/local/cuda-13.4/bin:$PATH"' ~/.zshrc 2>/dev/null || echo 'export PATH="/usr/local/cuda-13.4/bin:$PATH"' >> ~/.zshrc
+```
+
+Если nvcc отклоняет версию GCC, проверить `g++ --version`. Для этого случая Fedora 44 предлагает `sudo dnf install gcc15-c++`. Проверить `/usr/bin/g++-15 --version`, затем выполнить `export CUDAHOSTCXX=/usr/bin/g++-15` до первой конфигурации CMake в свежем каталоге. Использовать один компилятор хоста CUDA для обеих сборок. Если nvcc принимает системный GCC, менять компилятор не нужно.
+
+### Ubuntu 24.04 x86-64, APT и Bash
+
+Только для Ubuntu. На Fedora перейти к разделу 3.
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake git curl ca-certificates python3 libssl-dev procps
+```
+
+Для свежей Ubuntu 24.04 x86-64 ниже приведён вариант с CUDA 12.8. Для другой версии Ubuntu или более новой архитектуры GPU выбрать подходящий Toolkit по [руководству NVIDIA для WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html). Linux-драйвер NVIDIA внутри WSL устанавливать нельзя. Использовать пакет toolkit без cuda-drivers.
 
 ```bash
 cd ~
@@ -70,7 +114,7 @@ cd ~
 git clone --branch moe-tests-wsl https://github.com/simply-mike/llama.cpp.git llama-moe
 ```
 
-В начале каждой сессии, в том числе во втором терминале, выполнить блок ниже. При другом пути изменить LAB. Для этой версии в выводе git log должна быть база 0c4e8c850. Сборка base извлекается из неё через git archive, trial собирается из текущего каталога. Не менять код между прогонами.
+В начале каждой сессии, в том числе во втором терминале, выполнить блок ниже. При другом пути изменить LAB. Для этой версии должно появиться сообщение Base 0c4e8c850 OK. Сборка base извлекается из неё через git archive, trial собирается из текущего каталога. Не менять код между прогонами.
 
 ```bash
 export LAB="$HOME/llama-moe"
@@ -82,7 +126,8 @@ export WORK="$LAB/build-moe-lab/0c4e8c850"
 export SERVER="$WORK/trial/bin/llama-server"
 cd "$LAB"
 git status -sb
-git log -7 --oneline
+git log -1 --oneline
+git merge-base --is-ancestor 0c4e8c850 HEAD && echo "Base 0c4e8c850 OK"
 unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_IN_GRAPH LLAMA_ARG_LAZY_MODE PYTHONOPTIMIZE
 ```
 
@@ -292,7 +337,7 @@ cd "$LAB"
 
 | Симптом | Что проверить |
 |---|---|
-| nvidia-smi работает, nvcc отсутствует | Проверить PATH и установку Toolkit в Ubuntu. После смены Toolkit собирать в свежем каталоге |
+| nvidia-smi работает, nvcc отсутствует | Проверить PATH и установку Toolkit в текущем дистрибутиве WSL. После смены Toolkit собирать в свежем каталоге |
 | Ошибка AMX в amxtileintrin.h при компиляции internal-ops.cu | Записать версии nvcc и g++, свериться с [PR #34991](https://github.com/ggml-org/llama.cpp/pull/34991). Исправление сборки должно быть одинаковым у base и trial |
 | Процесс завершился с Killed | Проверить `free -h` и `dmesg -T \| tail -50` на OOM. Закрыть лишние процессы, проверить лимит WSL. Начать с OLMoE |
 | CUDA out of memory | Проверить nvidia-smi, освободить VRAM, снизить единицу sweep. Для ручного сервера уменьшить контекст или кеш. Зафиксировать изменение |

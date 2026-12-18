@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Called by run.sh in the repository root.
 set -euo pipefail
+mode=${3:-matrix}
 ref=e1c548b6be9366e4186d13419877fcdf4cf3e9aa
+if [[ $mode == suite ]]; then
+    ref=28c8a81a98cf68ddd47af5d12aa1aacdd1ca6d34
+fi
 routes=0b9890f799af9be07cdd655c6175ce4fb3b54972
 lab=experiments/wsl
 dir=build-moe-lab/matrix-${ref:0:9}
@@ -29,10 +33,13 @@ target_compile_features(moe-matrix PRIVATE cxx_std_17)
 target_link_libraries(moe-matrix PRIVATE llama ggml-cpu)
 CMAKE
 cmake -S "$src" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=ON
-mode=${3:-matrix}
 variants=(base routes)
-if [[ $mode == routes-v2 ]]; then
+if [[ $mode == routes-v2 || $mode == suite ]]; then
     variants+=(v2)
+fi
+if [[ $mode == suite ]]; then
+    variants+=(mmid)
+    files+=(ggml/src/ggml-cpu/ggml-cpu.c)
 fi
 for variant in "${variants[@]}"; do
     # Restore clean sources and fresh timestamps before each incremental build.
@@ -43,9 +50,11 @@ for variant in "${variants[@]}"; do
         git diff "$routes^" "$routes" -- "${files[@]}" | git apply --directory="$src"
     elif [[ $variant == v2 ]]; then
         git apply --directory="$src" "$lab/routes-v2.patch"
+    elif [[ $variant == mmid ]]; then
+        git apply --directory="$src" "$lab/mmid.patch"
     fi
     python3 -B "$lab/tuner/control.py" x x instrument "$src/src/llama-moe-cache.cpp"
-    if [[ $mode == routes-v2 ]]; then
+    if [[ $mode == routes-v2 || $mode == suite ]]; then
         python3 -B "$lab/routes_v2.py" instrument "$src/src/llama-moe-cache.cpp"
     fi
     cmake --build "$dir/build" --target moe-matrix test-moe-cache-ops -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
@@ -65,7 +74,7 @@ for variant in "${variants[@]}"; do
         done
     fi
 done
-if [[ $mode == quality || $mode == routes-v2 ]]; then
+if [[ $mode == quality || $mode == suite || $mode == routes-v2 ]]; then
     c++ -std=c++17 -O3 "$lab/compare-logits.cpp" -o "$dir/compare"
     python3 -B "$lab/${mode//-/_}.py" "$PWD/$dir" "$1" "$out"
 else

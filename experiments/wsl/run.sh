@@ -7,26 +7,53 @@ work="$PWD/build-moe-lab/${base:0:9}"
 action=${1:-help}
 case "$action" in
     cpu|build) ;;
-    routes-v2|quality|matrix|control|placement|probe|verify|bench|bench-host|tune|sweep)
+    suite|routes-v2|quality|matrix|control|placement|probe|verify|bench|bench-host|tune|sweep)
         model=${2:?Provide an absolute path to the GGUF}
         [[ "$model" == /* && -f "$model" ]] || { echo "GGUF not found: $model"; exit 1; } ;;
     pack)
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use cpu, build, routes-v2 MODEL, quality MODEL, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use cpu, build, suite MODEL [suite-ID], routes-v2 MODEL, quality MODEL, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
-out=$(mktemp -d "$work/results/$action-XXXXXX")
-echo "Results: $out"
-exec > >(tee "$out/session.log") 2>&1
-git rev-parse HEAD
-uname -sr
-lscpu
-free -h
-cmake --version
-python3 --version
+if [[ $action == suite && -n ${3:-} ]]; then
+    [[ $3 =~ ^suite-[[:alnum:]]{6}$ && -d "$work/results/$3" ]] || { echo "Invalid suite ID"; exit 1; }
+    out="$work/results/$3"
+else
+    out=$(mktemp -d "$work/results/$action-XXXXXX")
+fi
+system_info() {
+    git rev-parse HEAD
+    uname -sr
+    lscpu
+    free -h
+    cmake --version
+    python3 --version
+}
 unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_IN_GRAPH PYTHONOPTIMIZE
+echo "Results: $out"
+if [[ $action == suite ]]; then
+    exec 8>"$work/suite.lock"
+    flock -n 8 || { echo "Another suite is active"; exit 1; }
+    signature=$( { git rev-parse HEAD; sha256sum "$model" "$lab"/*.{sh,py,cpp,patch} "$lab/tuner/control.py"; } )
+    if [[ -n ${3:-} ]]; then
+        [[ "$signature" == "$(cat "$out/inputs.txt")" ]] || { echo "Model or code changed. Start a new suite."; exit 1; }
+    else
+        echo "$signature" > "$out/inputs.txt"
+    fi
+    status=0
+    (
+        system_info && nvidia-smi && nvcc --version || exit 1
+        bash "$lab/matrix.sh" "$model" "$out" "$action"
+    ) 2>&1 | tee -a "$out/session.log" || status=$?
+    archive="$PWD/results-${out##*/}.tar.gz"
+    tar -C "$work" -czf "$archive" "results/${out##*/}"
+    echo "$archive"
+    exit "$status"
+fi
+exec > >(tee "$out/session.log") 2>&1
+system_info
 if [[ "$action" == cpu ]]; then
     cp "$lab/cpu/fixed.txt" "$out/"
     python3 "$lab/cpu/pc.py" "$out"

@@ -6,6 +6,11 @@ mode=${1:-compact}
 variants=(base compact)
 if [[ $mode == hybrid ]]; then variants+=(hybrid); fi
 ref=775593b4b5dd531f7c80b028a4197d08a851a9a7
+patch="$lab/compact.patch"
+if [[ $mode == compact-final ]]; then
+    ref=e3f4539a85d2a2e25ad692aa27661ca271f0c054
+    patch="$lab/final.patch"
+fi
 mkdir -p build-moe-lab
 tmp=$(mktemp -d build-moe-lab/compact-build-XXXXXX)
 out=$(mktemp -d "build-moe-lab/$mode-XXXXXX")
@@ -33,10 +38,23 @@ CMAKE
         -DGGML_NATIVE=ON -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF
     for variant in "${variants[@]}"; do
         if [[ $variant == compact ]]; then
-            git apply --directory="$tmp" "$lab/compact.patch"
+            git apply --directory="$tmp" "$patch"
         elif [[ $variant == hybrid ]]; then
             git apply -R --directory="$tmp" "$lab/compact.patch"
             git apply --directory="$tmp" "$lab/hybrid.patch"
+        fi
+        if [[ $mode == compact-final ]]; then
+            expected=dc1a34978b38ceee49a57c7c2ee291bcc975d06f
+            if [[ $variant == compact ]]; then
+                echo "Candidate ca02bf9bddea72647f184ecdfa29039ef1d91a5f"
+                expected=b64e878349f7e0225cad5f288fc31af52eba8282
+            fi
+            actual=$(git hash-object --no-filters "$tmp/ggml/src/ggml-cpu/ggml-cpu.c")
+            echo "$variant ggml-cpu.c $actual"
+            if [[ $actual != "$expected" ]]; then
+                echo "Expected $expected" >&2
+                exit 1
+            fi
         fi
         # Fast rebuilds can share a timestamp on Make generators.
         find "$tmp/build" -name ggml-cpu.c.o -delete

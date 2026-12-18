@@ -22,19 +22,23 @@ def load(path, hybrid=False):
     return data
 
 
-def main(directory, out, hybrid=False):
+def main(directory, out, mode="compact"):
+    hybrid = mode == "hybrid"
+    expanded = hybrid or mode == "compact-final"
     runs = {"base": [], "compact": []}
     if hybrid:
         runs["hybrid"] = []
     order = [v for block in permutations(runs) for v in block] if hybrid else ["base", "compact", "compact", "base"] * 2
+    if mode == "compact-final":
+        order = ["base", "compact", "compact", "base"] * 3
     plans = {}
     reference = None
     for i, variant in enumerate(order):
         print(f"{i+1}/{len(order)} {variant}", flush=True)
         path = out / f"{i}-{variant}.txt"
         with path.open("w") as log:
-            subprocess.run([directory / variant, "hybrid" if hybrid else "compact"], stdout=log, check=True)
-        data = load(path, hybrid)
+            subprocess.run([directory / variant, "hybrid" if expanded else "compact"], stdout=log, check=True)
+        data = load(path, expanded)
         if reference is None:
             reference = data["HASH"]
         if data["HASH"] != reference:
@@ -67,7 +71,7 @@ def main(directory, out, hybrid=False):
             a, b = [[run[key] for run in group] for group in runs.values()]
             savings = [100*(1-y/x) for x, y in zip(a, b)]
             writer.writerow([*key, st.median(a), st.median(b), st.median(savings), sum(s > 0 for s in savings)])
-    print("64 matching output hashes, 32 smaller workspaces, 32 timing comparisons.")
+    print(f"{len(reference or {})} matching output hashes, {len(plans['base'])} smaller workspaces, {len(runs['base'][0])} timing comparisons.")
 
 
 def compare_hybrid(out, plans, runs):
@@ -96,4 +100,4 @@ def compare_hybrid(out, plans, runs):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:4] == ["hybrid"])
+    main(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "compact")

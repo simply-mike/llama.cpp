@@ -7,12 +7,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-int main() {
+int main(int argc, char ** argv) {
+    const bool hybrid = argc > 1 && strcmp(argv[1], "hybrid") == 0;
     ggml_cpu_init();
     auto pp = ggml_threadpool_params_default(4);
     auto pool = ggml_threadpool_new(&pp);
     for (int n : {64, 128, 256, 512}) {
-        for (int t : {1, 4, 512, 2048}) {
+        for (int t : {1, 4, 5, 512, 2048}) {
+            if (!hybrid && t == 5) { continue; }
             for (int b : {1, 8}) {
                 auto ctx = ggml_init({1 << 20, nullptr, true});
                 auto w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 1024, 2048, n);
@@ -27,7 +29,8 @@ int main() {
     }
 
     for (int n : {64, 256}) {
-        for (int t : {1, 4, 128, 512}) {
+        for (int t : {1, 3, 4, 5, 8, 128, 512}) {
+            if (!hybrid && (t == 3 || t == 5 || t == 8)) { continue; }
             for (int b : {1, 8}) {
                 int k = 256, m = 128;
                 auto ctx = ggml_init({96ull << 20, nullptr, false});
@@ -72,7 +75,7 @@ int main() {
                     }
                     printf("HASH %d %d %d %d %llx\n", n, t, b, mode, (unsigned long long)hash);
                     if (mode < 2) {
-                        const int reps = std::max(3, 512 / t);
+                        const int reps = hybrid ? std::max(12, 2048 / t) : std::max(3, 512 / t);
                         const auto start = std::chrono::steady_clock::now();
                         for (int i = 0; i < reps; ++i) {
                             if (ggml_graph_compute(g, &plan) != GGML_STATUS_SUCCESS) {

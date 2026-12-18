@@ -2,10 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 lab=experiments/wsl/compact
+mode=${1:-compact}
+variants=(base compact)
+if [[ $mode == hybrid ]]; then variants+=(hybrid); fi
 ref=775593b4b5dd531f7c80b028a4197d08a851a9a7
 mkdir -p build-moe-lab
 tmp=$(mktemp -d build-moe-lab/compact-build-XXXXXX)
-out=$(mktemp -d build-moe-lab/compact-XXXXXX)
+out=$(mktemp -d "build-moe-lab/$mode-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 echo "Results: $out"
 set +e
@@ -28,14 +31,26 @@ target_link_libraries(bench PRIVATE ggml-cpu ggml-base)
 CMAKE
     cmake -S "$tmp" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
         -DGGML_NATIVE=ON -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF
-    for variant in base compact; do
+    for variant in "${variants[@]}"; do
         if [[ $variant == compact ]]; then
             git apply --directory="$tmp" "$lab/compact.patch"
+        elif [[ $variant == hybrid ]]; then
+            git apply -R --directory="$tmp" "$lab/compact.patch"
+            git apply --directory="$tmp" "$lab/hybrid.patch"
         fi
+        # Fast rebuilds can share a timestamp on Make generators.
+        find "$tmp/build" -name ggml-cpu.c.o -delete
+        rm -f "$tmp/build/bench"
         cmake --build "$tmp/build" --target bench -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+        for previous in "$tmp"/{base,compact}; do
+            if [[ -f $previous ]] && cmp -s "$previous" "$tmp/build/bench"; then
+                echo "Identical binaries: ${previous##*/} and $variant" >&2
+                exit 1
+            fi
+        done
         cp "$tmp/build/bench" "$tmp/$variant"
     done
-    python3 -B "$lab/compare.py" "$tmp" "$out"
+    python3 -B "$lab/compare.py" "$tmp" "$out" "$mode"
 ) 2>&1 | tee "$out/session.log"
 status=$?
 set -e

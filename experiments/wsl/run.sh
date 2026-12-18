@@ -6,7 +6,7 @@ base=0c4e8c850d34eaa7e6db4760ed764a3ade667f28
 work="$PWD/build-moe-lab/${base:0:9}"
 action=${1:-help}
 case "$action" in
-    compact) exec bash "$lab/compact/run.sh" ;;
+    compact|hybrid) exec bash "$lab/compact/run.sh" "$action" ;;
     cpu|build) ;;
     suite|routes-v2|quality|matrix|control|placement|probe|verify|bench|bench-host|tune|sweep)
         model=${2:?Provide an absolute path to the GGUF}
@@ -15,7 +15,7 @@ case "$action" in
         tar -C "$work" --exclude='*.mct' --exclude='*.trace' -czf "$PWD/results-wsl.tar.gz" results
         echo "$PWD/results-wsl.tar.gz"
         exit ;;
-    *) echo "Use compact, cpu, build, suite MODEL [suite-ID], routes-v2 MODEL, quality MODEL, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
+    *) echo "Use compact, hybrid, cpu, build, suite MODEL [suite-ID], routes-v2 MODEL, quality MODEL, matrix MODEL, control MODEL [control-ID], placement MODEL [quick|full], probe MODEL, verify MODEL, bench MODEL, bench-host MODEL, tune MODEL [MiB], sweep MODEL [unit MiB], pack"; exit 1 ;;
 esac
 mkdir -p "$work/results"
 if [[ $action == suite && -n ${3:-} ]]; then
